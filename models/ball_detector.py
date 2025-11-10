@@ -40,7 +40,7 @@ class BallDetector:
             raise
         
         # Use lower threshold for ball detection (because ball is small)
-        self.confidence_threshold = CONFIDENCE_THRESHOLD * 0.6
+        self.confidence_threshold = BALL_MIN_CONFIDENCE
         self.iou_threshold = IOU_THRESHOLD
         
     def detect(self, frame):
@@ -53,7 +53,17 @@ class BallDetector:
         Returns:
             balls: List of detected tennis balls
         """
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        # Auto-select device (GPU or CPU)
+        # Priority: CUDA (NVIDIA) > MPS (Apple Silicon) > CPU
+        if USE_GPU:
+            if torch.cuda.is_available():
+                device = 'cuda'
+            elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+                device = 'mps'  # Apple Silicon GPU
+            else:
+                device = 'cpu'
+        else:
+            device = 'cpu'
         
         # Use YOLO detection
         results = self.model(
@@ -65,6 +75,9 @@ class BallDetector:
             device=device
         )
         
+        height, width = frame.shape[:2]
+        image_area = width * height
+        
         balls = []
         if len(results) > 0 and results[0].boxes is not None:
             boxes = results[0].boxes
@@ -74,8 +87,16 @@ class BallDetector:
                     bbox = box.xyxy[0].cpu().numpy()
                     confidence = float(box.conf[0].cpu().numpy())
                     
+                    # Filter by size (tennis ball should be small)
+                    x1, y1, x2, y2 = bbox.astype(int)
+                    bbox_area = (x2 - x1) * (y2 - y1)
+                    size_ratio = bbox_area / image_area
+                    
+                    # Tennis ball should be very small (less than 0.5% of image)
+                    if size_ratio > 0.005:
+                        continue  # Skip if too large
+                    
                     # Calculate ball center and radius
-                    x1, y1, x2, y2 = bbox
                     center_x = int((x1 + x2) / 2)
                     center_y = int((y1 + y2) / 2)
                     radius = int(max(x2 - x1, y2 - y1) / 2)
@@ -90,6 +111,12 @@ class BallDetector:
         # If YOLO didn't detect, try color-based detection as supplement
         if len(balls) == 0:
             balls = self._detect_by_color(frame)
+        
+        # Only keep the ball with highest confidence (tennis court has only one ball)
+        if len(balls) > MAX_BALLS:
+            # Sort by confidence and keep only the best one
+            balls.sort(key=lambda x: x['confidence'], reverse=True)
+            balls = balls[:MAX_BALLS]
         
         return balls
     
@@ -123,6 +150,9 @@ class BallDetector:
         # Find contours
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         
+        height, width = frame.shape[:2]
+        image_area = width * height
+        
         balls = []
         for contour in contours:
             area = cv2.contourArea(contour)
@@ -131,6 +161,12 @@ class BallDetector:
                 (x, y), radius = cv2.minEnclosingCircle(contour)
                 center = (int(x), int(y))
                 radius = int(radius)
+                
+                # Filter by size ratio
+                bbox_area = np.pi * radius * radius
+                size_ratio = bbox_area / image_area
+                if size_ratio > 0.005:
+                    continue  # Skip if too large
                 
                 # Calculate bounding box
                 bbox = [
@@ -146,6 +182,11 @@ class BallDetector:
                     'radius': radius,
                     'confidence': 0.5  # Lower confidence for color detection
                 })
+        
+        # Only keep the best one
+        if len(balls) > MAX_BALLS:
+            balls.sort(key=lambda x: x['confidence'], reverse=True)
+            balls = balls[:MAX_BALLS]
         
         return balls
 

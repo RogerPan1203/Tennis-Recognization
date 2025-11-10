@@ -10,7 +10,8 @@ from models.court_detector import CourtDetector
 from models.player_detector import PlayerDetector
 from models.ball_detector import BallDetector
 from utils.visualization import draw_detections
-from config import VIDEO_DIR, OUTPUT_DIR
+from config import VIDEO_DIR, OUTPUT_DIR, USE_GPU, FRAME_SKIP, RESIZE_FOR_DETECTION, DETECTION_WIDTH, DETECTION_HEIGHT
+import torch
 
 
 def process_video(video_path, output_path=None):
@@ -23,6 +24,23 @@ def process_video(video_path, output_path=None):
     """
     print("=" * 60, flush=True)
     print("Initializing detectors...", flush=True)
+    
+    # Check GPU availability
+    if USE_GPU:
+        if torch.cuda.is_available():
+            device_name = f"CUDA ({torch.cuda.get_device_name(0)})"
+        elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+            device_name = "MPS (Apple Silicon GPU)"
+        else:
+            device_name = "CPU (GPU not available)"
+    else:
+        device_name = "CPU (GPU disabled)"
+    
+    print(f"Using device: {device_name}", flush=True)
+    if FRAME_SKIP > 1:
+        print(f"Frame skip: Processing every {FRAME_SKIP} frames (faster processing)", flush=True)
+    if RESIZE_FOR_DETECTION:
+        print(f"Detection resize: {DETECTION_WIDTH}x{DETECTION_HEIGHT} (faster but less accurate)", flush=True)
     
     # Initialize detectors
     court_detector = CourtDetector()
@@ -88,11 +106,53 @@ def process_video(video_path, output_path=None):
             
             frame_count += 1
             
+            # Skip frames for faster processing
+            if frame_count % FRAME_SKIP != 0:
+                # Write original frame without detection
+                out.write(frame)
+                continue
+            
+            # Resize frame for detection if enabled (faster processing)
+            detection_frame = frame
+            scale_x, scale_y = 1.0, 1.0
+            if RESIZE_FOR_DETECTION:
+                original_height, original_width = frame.shape[:2]
+                detection_frame = cv2.resize(frame, (DETECTION_WIDTH, DETECTION_HEIGHT))
+                scale_x = original_width / DETECTION_WIDTH
+                scale_y = original_height / DETECTION_HEIGHT
+            
             # Detection
-            lines = court_detector.detect_lines(frame)
-            filtered_lines = court_detector.filter_court_lines(lines, frame.shape)
-            players = player_detector.detect(frame)
-            balls = ball_detector.detect(frame)
+            lines = court_detector.detect_lines(detection_frame)
+            filtered_lines = court_detector.filter_court_lines(lines, detection_frame.shape)
+            
+            # Estimate court area for player filtering
+            court_mask, court_bbox = court_detector.estimate_court_area(filtered_lines, detection_frame.shape)
+            
+            # Detect players with court filtering (only players on court)
+            players = player_detector.detect(detection_frame, court_mask=court_mask, court_bbox=court_bbox)
+            balls = ball_detector.detect(detection_frame)
+            
+            # Scale back bboxes if frame was resized
+            if RESIZE_FOR_DETECTION:
+                for player in players:
+                    player['bbox'] = [
+                        int(player['bbox'][0] * scale_x),
+                        int(player['bbox'][1] * scale_y),
+                        int(player['bbox'][2] * scale_x),
+                        int(player['bbox'][3] * scale_y)
+                    ]
+                for ball in balls:
+                    ball['bbox'] = [
+                        int(ball['bbox'][0] * scale_x),
+                        int(ball['bbox'][1] * scale_y),
+                        int(ball['bbox'][2] * scale_x),
+                        int(ball['bbox'][3] * scale_y)
+                    ]
+                    ball['center'] = (
+                        int(ball['center'][0] * scale_x),
+                        int(ball['center'][1] * scale_y)
+                    )
+                    ball['radius'] = int(ball['radius'] * max(scale_x, scale_y))
             
             # Visualization
             annotated_frame = draw_detections(
@@ -186,7 +246,12 @@ def process_image(image_path, output_path=None):
     # Detection
     lines = court_detector.detect_lines(frame)
     filtered_lines = court_detector.filter_court_lines(lines, frame.shape)
-    players = player_detector.detect(frame)
+    
+    # Estimate court area for player filtering
+    court_mask, court_bbox = court_detector.estimate_court_area(filtered_lines, frame.shape)
+    
+    # Detect players with court filtering (only players on court)
+    players = player_detector.detect(frame, court_mask=court_mask, court_bbox=court_bbox)
     balls = ball_detector.detect(frame)
     
     print("=" * 60, flush=True)
@@ -247,24 +312,51 @@ def process_image(image_path, output_path=None):
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("=" * 60)
-        print("Tennis Match Visual Recognition System")
-        print("=" * 60)
-        print("\nUsage:")
-        print("  python main.py <video/image_path> [output_path]")
-        print("\nExamples:")
-        print("  python main.py data/videos/tennis_match.mp4")
-        print("  python main.py data/videos/tennis_frame.jpg")
-        print("  python main.py data/videos/tennis_match.mp4 output.mp4")
-        print("\nFeatures:")
-        print("  - Detect tennis court lines")
-        print("  - Detect player positions")
-        print("  - Detect tennis ball positions")
-        print("=" * 60)
-        sys.exit(1)
-    
-    input_path = sys.argv[1]
-    output_path = sys.argv[2] if len(sys.argv) > 2 else None
+        # Try to find default test file
+        default_video = os.path.join(VIDEO_DIR, "new.mp4")
+        default_image = None
+        
+        # Check for common image extensions
+        for ext in ['.jpg', '.jpeg', '.png']:
+            test_img = os.path.join(VIDEO_DIR, f"test{ext}")
+            if os.path.exists(test_img):
+                default_image = test_img
+                break
+        
+        if os.path.exists(default_video):
+            print("=" * 60)
+            print("No arguments provided, using default test video")
+            print(f"Using: {default_video}")
+            print("=" * 60)
+            input_path = default_video
+            output_path = None
+        elif default_image and os.path.exists(default_image):
+            print("=" * 60)
+            print("No arguments provided, using default test image")
+            print(f"Using: {default_image}")
+            print("=" * 60)
+            input_path = default_image
+            output_path = None
+        else:
+            print("=" * 60)
+            print("Tennis Match Visual Recognition System")
+            print("=" * 60)
+            print("\nUsage:")
+            print("  python main.py <video/image_path> [output_path]")
+            print("\nExamples:")
+            print("  python main.py data/videos/tennis_match.mp4")
+            print("  python main.py data/videos/tennis_frame.jpg")
+            print("  python main.py data/videos/tennis_match.mp4 output.mp4")
+            print("\nFeatures:")
+            print("  - Detect tennis court lines")
+            print("  - Detect player positions")
+            print("  - Detect tennis ball positions")
+            print("\nNote: Place test files in data/videos/ directory to run without arguments")
+            print("=" * 60)
+            sys.exit(1)
+    else:
+        input_path = sys.argv[1]
+        output_path = sys.argv[2] if len(sys.argv) > 2 else None
     
     # Check if file exists
     if not os.path.exists(input_path):
